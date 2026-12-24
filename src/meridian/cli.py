@@ -44,13 +44,21 @@ def main():
     control.add_argument("action", choices=["pause", "resume"])
     sub.add_parser("replay-drill")
     sub.add_parser("worker")
+    for name in ("live-ingest", "live-stream"):
+        sub.add_parser(name).add_argument("--seconds", type=int, help="Stop after this long (default: run until stopped)")
+    sub.add_parser("live-report")
+    sub.add_parser("live-check")
     sub.add_parser("forecast", help="Rolling-origin forecasting evaluation (Gate 4)")
     sub.add_parser("inventory", help="SIMULATED inventory scenarios from held-out forecasts")
     job = sub.add_parser("job", help="Enqueue an allow-listed demo job for the worker")
     job.add_argument("kind", choices=["incident", "repair", "reset", "interrupted-publish"])
     args = parser.parse_args()
     show = lambda value: print(json.dumps(value, indent=2, default=str))
-    if args.command in ("download", "convert"):
+    if args.command.startswith("live-"):
+        from . import live
+        step = args.command.removeprefix("live-")
+        getattr(live, step)(*([args.seconds] if step in ("ingest", "stream") else []))
+    elif args.command in ("download", "convert"):
         from . import source
         getattr(source, args.command)()
     elif args.command == "smoke":
