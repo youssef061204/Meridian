@@ -32,6 +32,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "ROOT", project_root)
     monkeypatch.setattr(api, "DATA", data)
     monkeypatch.setattr(api, "RUNTIME", runtime)
+    # Every test publishes the same snapshot id, so nothing may be reused from an earlier test or run.
+    monkeypatch.setattr(api, "CACHE", tmp_path / "serving-cache")
+    monkeypatch.setattr(api, "_verified", set())
+    monkeypatch.setattr(api, "_rollups", {})
     with TestClient(api.app) as test_client:
         yield test_client, data, runtime
 
@@ -295,3 +299,34 @@ def test_demo_controls_require_local_header_and_allow_listed_jobs(published):
 def test_unknown_api_route_is_not_mistaken_for_frontend(published):
     test_client, _, _, _ = published
     assert test_client.get("/api/not-a-real-route").status_code == 404
+
+
+FILTERS = [{}, {"country": "France"}, {"country": "Nowhere"}, {"start": "2009-12-02"}, {"end": "2009-12-01"},
+           {"country": "United Kingdom", "start": "2009-12-01", "end": "2009-12-02"}]
+
+
+@pytest.mark.parametrize("params", FILTERS, ids=str)
+def test_overview_summaries_match_a_scan_of_the_fact_table(published, params):
+    """The summaries are added up again per filter, so compare them with the lines themselves."""
+    test_client, data = published[0], published[1]
+    facts = pq.read_table(next((data / "serving" / "snapshots").glob("*/fact_invoice_line/*.parquet"))).to_pylist()
+    lines = [f for f in facts if params.get("country", f["country"]) == f["country"]
+             and params.get("start", "0") <= str(f["date"]) <= params.get("end", "9")]
+    body = test_client.get("/api/overview", params=params).json()
+    assert body["selected_rows"] == len(lines)
+    assert body["metrics"]["net_recorded_gbp"] == pytest.approx(float(sum(f["line_amount"] for f in lines)))
+    assert body["metrics"]["known_customer_rows"] == sum(f["customer_id"] is not None for f in lines)
+    for key, column, name in (("daily", "date", "date"), ("products", "stock_code", "stock_code"), ("countries", "country", "country")):
+        expected = {}
+        for f in lines:
+            expected[str(f[column])] = expected.get(str(f[column]), 0) + float(f["line_amount"])
+        assert {row[name]: row["net_recorded_gbp"] for row in body[key]} == pytest.approx(expected)
+
+
+def test_summaries_are_built_once_per_snapshot(published, monkeypatch):
+    test_client = published[0]
+    test_client.get("/api/overview")
+    connect, opened = api.duckdb.connect, []
+    monkeypatch.setattr(api.duckdb, "connect", lambda *args: opened.append(1) or connect(*args))
+    assert test_client.get("/api/overview", params={"country": "France"}).status_code == 200
+    assert opened == []

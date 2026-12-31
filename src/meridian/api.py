@@ -5,9 +5,10 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 
@@ -17,9 +18,17 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .common import DATA, ROOT, RUNTIME, now, read_json, sha256
-from .pipeline import metrics_query
 
-app = FastAPI(title="MERIDIAN", description="Local historical retail portfolio case study")
+@asynccontextmanager
+async def lifespan(_app):
+    try:                       # build the summaries now, so that the first visitor doesn't wait for them
+        rollups(local_snapshot(snapshot()[0])).close()
+    except (HTTPException, OSError, duckdb.Error):
+        pass                   # no usable snapshot yet: requests report the reason
+    yield
+
+
+app = FastAPI(title="MERIDIAN", description="Local historical retail portfolio case study", lifespan=lifespan)
 
 
 CACHE = Path(os.environ.get("MERIDIAN_SERVING_CACHE", Path(tempfile.gettempdir()) / "meridian-serving-cache"))
@@ -79,6 +88,47 @@ def serving():
         con.close()
 
 
+_rollups: dict[str, duckdb.DuckDBPyConnection] = {}
+_rollup_lock = threading.Lock()
+
+
+def rollups(folder: Path) -> duckdb.DuckDBPyConnection:
+    """Open a cursor on in-memory summaries of one immutable snapshot, built on its first use.
+
+    Every overview number is a sum or a count, so sums per day, country and product description
+    can be added up again for any filter. The full history has 1.06M lines but only about 3,200
+    day and country pairs.
+    """
+    with _rollup_lock:
+        con = _rollups.get(folder.name)
+        if con is None:
+            con = duckdb.connect()
+            con.execute("SET threads=2")
+            con.execute(f"SET memory_limit='{os.environ.get('MERIDIAN_API_DUCKDB_MEMORY', '256MB')}'")
+            con.execute(f"CREATE VIEW fact AS SELECT * FROM read_parquet('{(folder/'fact_invoice_line').as_posix()}/*.parquet')")
+            con.execute("""CREATE TABLE day_country AS SELECT date, country,
+                sum(CASE WHEN line_amount>0 THEN line_amount ELSE 0 END) AS gross_positive_gbp,
+                sum(CASE WHEN line_amount<0 THEN line_amount ELSE 0 END) AS negative_adjustments_gbp,
+                sum(line_amount) AS net_recorded_gbp,
+                sum(CASE WHEN quantity>0 THEN quantity ELSE 0 END) AS positive_units,
+                count(customer_id) AS known_customer_rows, count(*) AS accepted_rows
+                FROM fact GROUP BY date, country""")
+            # Ordered by date, so that a date range only reads the blocks it needs.
+            con.execute("""CREATE TABLE product_day AS SELECT date, country, stock_code, description,
+                sum(line_amount) AS net_recorded_gbp,
+                sum(CASE WHEN quantity>0 THEN quantity ELSE 0 END) AS positive_units,
+                count(*) FILTER (WHERE quantity>0) AS positive_lines
+                FROM fact GROUP BY date, country, stock_code, description ORDER BY date""")
+            con.execute("""CREATE TABLE product_all_days AS SELECT country, stock_code, description,
+                sum(net_recorded_gbp) AS net_recorded_gbp, sum(positive_units) AS positive_units,
+                sum(positive_lines) AS positive_lines
+                FROM product_day GROUP BY country, stock_code, description""")
+            while len(_rollups) >= 2:      # the published snapshot, and the one before it during a switch
+                _rollups.pop(next(iter(_rollups)))
+            _rollups[folder.name] = con
+        return con.cursor()
+
+
 def rows(con, query, args=None):
     result = con.execute(query, args or [])
     columns = [d[0] for d in result.description]
@@ -102,21 +152,25 @@ def health():
 @app.get("/api/overview")
 def overview(country: str | None = None, start: date | None = None, end: date | None = None):
     where, args = filters(country, start, end)
-    with serving() as (con, manifest):
-        if args:   # filtered: parameters cannot be bound inside a view, so materialise the (smaller) selection
-            con.execute("CREATE TEMP TABLE selected AS SELECT * FROM fact_invoice_line WHERE " + where, args)
-        else:      # unfiltered: a view avoids copying ~1M rows per request
-            con.execute("CREATE TEMP VIEW selected AS SELECT * FROM fact_invoice_line")
-        metrics = rows(con, metrics_query("selected"))[0]
-        metrics["accepted_rows"] = con.execute("SELECT count(*) FROM selected").fetchone()[0]
-        daily = rows(con, "SELECT date, sum(CASE WHEN line_amount>0 THEN line_amount ELSE 0 END) AS gross_positive_gbp, sum(CASE WHEN line_amount<0 THEN line_amount ELSE 0 END) AS negative_adjustments_gbp, sum(line_amount) AS net_recorded_gbp, sum(CASE WHEN quantity>0 THEN quantity ELSE 0 END) AS positive_units FROM selected GROUP BY date ORDER BY date")
-        products = rows(con, "SELECT stock_code,coalesce(mode(CASE WHEN quantity>0 THEN description END),max(description)) AS description,sum(line_amount) AS net_recorded_gbp,sum(CASE WHEN quantity>0 THEN quantity ELSE 0 END) AS positive_units FROM selected GROUP BY stock_code ORDER BY net_recorded_gbp DESC LIMIT 15")
-        countries = rows(con, "SELECT country,sum(line_amount) AS net_recorded_gbp,count(*) AS rows FROM selected GROUP BY country ORDER BY net_recorded_gbp DESC")
+    folder, manifest = snapshot()
+    snapshot_folder = local_snapshot(folder)
+    with rollups(snapshot_folder) as con:
+        metrics = rows(con, f"""SELECT coalesce(sum(gross_positive_gbp),0) AS gross_positive_gbp,
+            coalesce(sum(negative_adjustments_gbp),0) AS negative_adjustments_gbp, coalesce(sum(net_recorded_gbp),0) AS net_recorded_gbp,
+            coalesce(sum(positive_units),0) AS positive_units, coalesce(sum(known_customer_rows),0) AS known_customer_rows,
+            coalesce(sum(accepted_rows),0) AS accepted_rows FROM day_country WHERE {where}""", args)[0]
+        daily = rows(con, f"SELECT date, sum(gross_positive_gbp) AS gross_positive_gbp, sum(negative_adjustments_gbp) AS negative_adjustments_gbp, sum(net_recorded_gbp) AS net_recorded_gbp, sum(positive_units) AS positive_units FROM day_country WHERE {where} GROUP BY date ORDER BY date", args)
+        # A product is shown under the description that most of its positive lines use.
+        products = rows(con, f"""WITH descriptions AS (
+              SELECT stock_code, description, sum(net_recorded_gbp) AS net, sum(positive_units) AS units, sum(positive_lines) AS lines
+              FROM {"product_day" if start or end else "product_all_days"} WHERE {where} GROUP BY stock_code, description)
+            SELECT stock_code, coalesce(first(description ORDER BY lines DESC, description) FILTER (WHERE lines>0 AND description IS NOT NULL), max(description)) AS description,
+              sum(net) AS net_recorded_gbp, sum(units) AS positive_units
+            FROM descriptions GROUP BY stock_code ORDER BY net_recorded_gbp DESC, stock_code LIMIT 15""", args)
+        countries = rows(con, f"SELECT country, sum(net_recorded_gbp) AS net_recorded_gbp, sum(accepted_rows) AS rows FROM day_country WHERE {where} GROUP BY country ORDER BY net_recorded_gbp DESC, country", args)
         cohorts = []
-        snapshot_folder = local_snapshot(DATA / "serving" / "snapshots" / manifest["id"])
         if (snapshot_folder/"cohort_retention").exists() and not (country or start or end):
-            con.execute(f"CREATE VIEW cohort_retention AS SELECT * FROM read_parquet('{(snapshot_folder/'cohort_retention').as_posix()}/*.parquet')")
-            cohorts = rows(con, "SELECT *,cohort_size AS cohort_customers,is_period_within_source_bounds AS is_complete_month FROM cohort_retention ORDER BY cohort_month,month_index")
+            cohorts = rows(con, f"SELECT *,cohort_size AS cohort_customers,is_period_within_source_bounds AS is_complete_month FROM read_parquet('{(snapshot_folder/'cohort_retention').as_posix()}/*.parquet') ORDER BY cohort_month,month_index")
         comparison = None
         bound = min(date.fromisoformat(manifest["date_max"])-timedelta(days=1), end or date.max)
         previous_start = bound-timedelta(days=55)
@@ -124,11 +178,11 @@ def overview(country: str | None = None, start: date | None = None, end: date | 
             current_start, previous_end = bound-timedelta(days=27),bound-timedelta(days=28)
             def period(a,b):
                 predicate, values = filters(country,a,b)
-                return con.execute("SELECT coalesce(sum(line_amount),0) FROM fact_invoice_line WHERE "+predicate,values).fetchone()[0]
+                return con.execute("SELECT coalesce(sum(net_recorded_gbp),0) FROM day_country WHERE "+predicate,values).fetchone()[0]
             current_net, previous_net = period(current_start,bound),period(previous_start,previous_end)
             comparison = dict(current_start=str(current_start),current_end=str(bound),previous_start=str(previous_start),previous_end=str(previous_end),current_net_gbp=current_net,previous_net_gbp=previous_net,change_gbp=current_net-previous_net,change_pct=(current_net-previous_net)/abs(previous_net)*100 if previous_net else None,limitation="Equal 28-calendar-day windows; source's final day excluded as potentially partial. No-source days are unavailable, not proven zero sales. This is an association within recorded exports, not a causal estimate.")
         warning = "Original workbook coordinates are preserved. Identical transaction payloads occur across the overlapping December 2010 exports; unique real-world purchases require client reconciliation."
-        return {"snapshot":manifest,"metrics":metrics,"daily":daily,"products":products,"countries":countries,"cohorts":cohorts,"comparison":comparison,"quality":{"known_customer_rows":metrics["known_customer_rows"],"accepted_rows":metrics["accepted_rows"],"source_overlap_warning":warning if manifest.get("profile")=="full" else ""},"filters":{"countries":[r[0] for r in con.execute("SELECT DISTINCT country FROM fact_invoice_line ORDER BY country").fetchall()]},"selected_rows":metrics["accepted_rows"]}
+        return {"snapshot":manifest,"metrics":metrics,"daily":daily,"products":products,"countries":countries,"cohorts":cohorts,"comparison":comparison,"quality":{"known_customer_rows":metrics["known_customer_rows"],"accepted_rows":metrics["accepted_rows"],"source_overlap_warning":warning if manifest.get("profile")=="full" else ""},"filters":{"countries":[r[0] for r in con.execute("SELECT DISTINCT country FROM day_country ORDER BY country").fetchall()]},"selected_rows":metrics["accepted_rows"]}
 
 
 @app.get("/api/lineage")

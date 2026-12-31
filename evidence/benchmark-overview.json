@@ -1,0 +1,31 @@
+{
+  "recorded_at": "2026-12-31T06:57:10Z",
+  "baseline_commit": "10b36f0",
+  "duckdb": "1.2.2",
+  "snapshot_id": "20261116T192553-472ac294",
+  "scope": "handler and JSON encoding in one process on one laptop; no HTTP or Docker",
+  "first_request_including_build_ms": 2159.9,
+  "results_equal": true,
+  "endpoints": {
+    "no filter": {
+      "before_p50_ms": 431.2,
+      "after_p50_ms": 26.7,
+      "speedup": 16.1
+    },
+    "country=France": {
+      "before_p50_ms": 358.7,
+      "after_p50_ms": 13.0,
+      "speedup": 27.7
+    },
+    "2011-01-01 to 2011-06-30": {
+      "before_p50_ms": 520.0,
+      "after_p50_ms": 15.0,
+      "speedup": 34.6
+    },
+    "80 random filters": {
+      "before_p50_ms": 252.5,
+      "after_p50_ms": 6.4,
+      "speedup": 39.6
+    }
+  }
+}
